@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.7.2](https://github.com/echo8134/foundry-mcp/compare/v0.7.1...v0.7.2) (2026-12-29)
+
+
+### Bug Fixes
+
+* **scene:** preserve variant visibility and teleport targets during sync ([#17](https://github.com/echo8134/foundry-mcp/issues/17)) ([3d12123](https://github.com/echo8134/foundry-mcp/commit/3d1212302f0da229cbdff632d2bec2e0957599a4))
+
 ## [0.7.1](https://github.com/echo8134/foundry-mcp/compare/v0.7.0...v0.7.1) (2026-11-24)
 
 
