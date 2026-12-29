@@ -1,7 +1,7 @@
 // sync_regions, which brings the regions the bridge made on one level set of a scene to a given list. planRegionSync
 // runs every check and reads only. writeRegionSync writes the plan and reports from the stored data.
 
-import { isPlainObject, writeOutcome } from "./data-diff.mjs";
+import { isPlainObject, sameData, writeOutcome } from "./data-diff.mjs";
 import { findDocument, systemTypes, unknownType } from "./document-access.mjs";
 import { rulesOf } from "./document-rules.mjs";
 import { MethodError } from "./errors.mjs";
@@ -133,6 +133,40 @@ function refuseLosingHandMade(deleted) {
   }
 }
 
+function* referencedTargets(behavior, edit, targets) {
+  for (const { key, names } of referenceFields(behavior.type)) {
+    if (names !== "Region") continue;
+    const value = edit?.[key] === undefined ? behavior._source.system?.[key] : edit[key];
+    for (const uuid of [value].flat()) {
+      if (typeof uuid !== "string") continue;
+      const target = targets.get(foundry.utils.parseUuid(uuid, { relative: behavior })?.uuid);
+      if (target && target !== behavior.parent) yield target;
+    }
+  }
+}
+
+/** Check the planned destinations before writing, then the actual ones in case a hook refused a change. */
+function deletionConflict(deleted, plans = [], includeInternal = false) {
+  if (!deleted.length) return null;
+  const targets = new Map(deleted.map((region) => [region.uuid, region]));
+  const stale = new Set(plans.flatMap((plan) => plan.stale));
+  const edits = new Map(
+    plans.flatMap((plan) => (plan.behaviors ?? []).map((b) => [b.document, b.write.wanted.system]))
+  );
+  for (const scene of game.scenes.values()) {
+    for (const region of scene.regions.values()) {
+      if (!includeInternal && targets.has(region.uuid)) continue;
+      for (const behavior of region.behaviors.values()) {
+        if (stale.has(behavior)) continue;
+        for (const target of referencedTargets(behavior, edits.get(behavior), targets)) {
+          return `The ${behavior.type} behavior ${behavior.id} of the region ${region.name} in ${scene.name} still points to ${target.name} (${target.uuid}). Keep the region or change the destination before deleting it.`;
+        }
+      }
+    }
+  }
+  return null;
+}
+
 /**
  * The bridge-made regions of the scene that have a name once the call is written: the one of the call, under the id
  * it has or is created under, and those of other level sets. A region made by hand is named by its UUID.
@@ -245,6 +279,14 @@ function referenceData(references, scene = null) {
   return { fields, pending };
 }
 
+/** An omitted field can take a waiting name only when it now has exactly one suitable target. */
+function waitingTarget(type, name, named) {
+  const { own, others } = named(name);
+  const [target, ...more] = [...own, ...others];
+  const refusal = BEHAVIOR_CHECKS[type]?.target;
+  return target && more.length === 0 && !refusal?.({ ...target, label: name }) ? target : null;
+}
+
 /**
  * Every check of the behaviors an entry gives, against the bridge-made behaviors of its region. Those someone added
  * in Foundry are never found and never deleted. Reads only.
@@ -252,7 +294,7 @@ function referenceData(references, scene = null) {
  * @param {boolean} stored whether the region exists
  * @returns {Promise<{behaviors: BehaviorPlan[], stale: any[]}>}
  */
-async function planBehaviors(region, stored, entries, where, { scene, levels, resolve }) {
+async function planBehaviors(region, stored, entries, where, { scene, levels, resolve, named }) {
   const kind = kindOf("RegionBehavior");
   const types = systemTypes("RegionBehavior");
   const mine = stored ? region.behaviors.filter(isManaged) : [];
@@ -281,11 +323,18 @@ async function planBehaviors(region, stored, entries, where, { scene, levels, re
       at
     );
     const references = await checkedReferences(type, fields.system, resolve, at);
-    const initial = referenceData(references);
-    // A field the entry leaves out keeps the names it waits for, as it keeps its stored destinations.
+    // Resolve omitted destinations in the same write as an explicit edit, including the retry after a veto.
     const kept = behavior ? pendingOf(behavior).filter(({ field }) => fields.system?.[field] === undefined) : [];
+    for (const [key, waiting] of Object.entries(Object.groupBy(kept, (one) => one.field))) {
+      const current = (absoluteSystem(behavior)[key] ?? []).map((uuid) => ({ uuid }));
+      const targets = waiting.map(({ region }) => waitingTarget(type, region, named) ?? { pending: region });
+      references.push({ key, list: true, targets: [...current, ...targets] });
+    }
+    const initial = referenceData(references);
     const stated = { ...fields, name };
-    if (isPlainObject(fields.system)) stated.system = { ...fields.system, ...initial.fields };
+    if (references.length > 0 && (fields.system === undefined || isPlainObject(fields.system))) {
+      stated.system = { ...fields.system, ...initial.fields };
+    }
     const id = behavior?.id ?? foundry.utils.randomID();
     let data = null;
     let write;
@@ -304,7 +353,7 @@ async function planBehaviors(region, stored, entries, where, { scene, levels, re
         same: sameReferences
       }));
     }
-    const pending = [...kept, ...initial.pending];
+    const pending = initial.pending;
     const plan = {
       id,
       name,
@@ -321,7 +370,7 @@ async function planBehaviors(region, stored, entries, where, { scene, levels, re
       plan.afterCreate = () => {
         const landed = referenceData(references, scene);
         if (landed.pending.length === initial.pending.length) return plan;
-        const pending = [...kept, ...landed.pending];
+        const pending = landed.pending;
         const wanted = { ...write.wanted, system: { ...write.wanted.system, ...landed.fields } };
         return {
           ...plan,
@@ -423,16 +472,13 @@ async function planWaiting(scene, plans, deleted, named) {
     plans.flatMap((plan) => [...(plan.behaviors ?? []).map((behavior) => behavior.document), ...plan.stale])
   );
   const waiting = [];
-  for (const region of scene.regions.filter((one) => !deleted.includes(one))) {
+  const removed = new Set(deleted);
+  for (const region of scene.regions.filter((one) => !removed.has(one))) {
     for (const behavior of region.behaviors.filter((one) => !written.has(one))) {
       const pending = pendingOf(behavior);
       const found = pending.flatMap((one) => {
-        const { own, others } = named(one.region);
-        const [target, ...more] = [...own, ...others];
-        const refusal = BEHAVIOR_CHECKS[behavior.type]?.target;
-        return target && more.length === 0 && !refusal?.({ ...target, label: one.region })
-          ? [{ ...one, ...target }]
-          : [];
+        const target = waitingTarget(behavior.type, one.region, named);
+        return target ? [{ ...one, ...target }] : [];
       });
       const plan = await waitingPlan(region, behavior, pending, found);
       if (plan) waiting.push(plan);
@@ -494,10 +540,13 @@ export async function planRegionSync(scene, { frame, levels = [], regions }) {
     scene,
     levels,
     geometry: { frame: frame ?? sceneFrame(rect), rect },
+    named,
     resolve: referenceResolver(named, deleted)
   };
   const plans = [];
   for (const claim of claims) plans.push(await planRegion(claim, context));
+  const conflict = deletionConflict(deleted, plans);
+  if (conflict) throw refuse(conflict);
   const names = new Set(claims.map((claim) => claim.name));
   // A region of the same name on another level set is no double of an entry: every floor may have its stairs.
   const handPlaced = scene.regions
@@ -569,7 +618,7 @@ function resultOf(scene, plan, before) {
 }
 
 /** What the stored data shows of a plan after a write that threw: Foundry may have applied a part of it. */
-function describeWritten({ regions, resolved = [], deleted }) {
+function describeWritten({ regions, resolved = [], deleted }, changedLinks) {
   const behaviorPart = (regionName, behavior) =>
     writtenPart(`behavior of the region ${regionName}`, { ...behavior, name: behavior.name || behavior.type });
   return writtenBefore([
@@ -581,6 +630,7 @@ function describeWritten({ regions, resolved = [], deleted }) {
         : [])
     ]),
     ...resolved.flatMap((one) => behaviorPart(one.region.name, { ...one, name: "", created: false })),
+    ...changedLinks,
     ...(deleted > 0 ? [`${deleted} regions deleted`] : [])
   ]);
 }
@@ -636,6 +686,64 @@ function regionSteps(scene, plan) {
   ];
 }
 
+async function deleteBatch(scene, regions) {
+  await CONFIG.Region.documentClass.deleteDocuments(
+    regions.map((region) => region.id),
+    { parent: scene }
+  );
+  const retained = regions.filter((region) => scene.regions.has(region.id));
+  if (retained.length) {
+    throw new Error(
+      `The following regions still exist after deletion: ${retained.map((region) => region.name).join(", ")}`
+    );
+  }
+}
+
+/** A hook can veto any one deletion. Remove sources before destinations, in batches with no incoming links. */
+async function deleteRegions(scene, deleted) {
+  const conflict = deletionConflict(deleted);
+  if (conflict) throw new Error(conflict);
+  const targets = new Map(deleted.map((region) => [region.uuid, region]));
+  const incoming = new Map(deleted.map((region) => [region, 0]));
+  const outgoing = new Map();
+  for (const region of deleted) {
+    const links = [...region.behaviors.values()].flatMap((behavior) => [...referencedTargets(behavior, null, targets)]);
+    outgoing.set(region, links);
+    for (const target of links) incoming.set(target, incoming.get(target) + 1);
+  }
+  let batch = deleted.filter((region) => !incoming.get(region));
+  while (batch.length) {
+    await deleteBatch(scene, batch);
+    const next = [];
+    for (const region of batch) {
+      targets.delete(region.uuid);
+      for (const target of outgoing.get(region)) {
+        const count = incoming.get(target) - 1;
+        incoming.set(target, count);
+        if (!count) next.push(target);
+      }
+    }
+    batch = next;
+  }
+  if (!targets.size) return;
+
+  // A cycle has no first source. Remove its internal links, preserving all other destinations.
+  const remaining = [...targets.values()];
+  for (const parent of remaining) {
+    const updates = [];
+    for (const behavior of parent.behaviors.values()) {
+      if (!isManaged(behavior) || behavior.type !== "teleportToken") continue;
+      const { destinations } = absoluteSystem(behavior);
+      const kept = destinations.filter((uuid) => uuid === parent.uuid || !targets.has(uuid));
+      if (kept.length !== destinations.length) updates.push({ _id: behavior.id, system: { destinations: kept } });
+    }
+    if (updates.length) await CONFIG.RegionBehavior.documentClass.updateDocuments(updates, { parent });
+  }
+  const link = deletionConflict(remaining, [], true);
+  if (link) throw new Error(link);
+  await deleteBatch(scene, remaining);
+}
+
 /**
  * The Foundry calls that come after regionSteps: the behaviors that waited for a region of this call, then the
  * deletion of regions, last so that a call that fails earlier has deleted none.
@@ -652,11 +760,7 @@ function closingSteps(scene, plan) {
     })),
     {
       what: "deleting the regions the call does not name",
-      run: () =>
-        some(
-          plan.deleted.map((region) => region.id),
-          (ids) => CONFIG.Region.documentClass.deleteDocuments(ids, { parent: scene })
-        )
+      run: () => some(plan.deleted, (deleted) => deleteRegions(scene, deleted))
     }
   ];
 }
@@ -670,7 +774,20 @@ export async function writeRegionSync(scene, plan) {
   const before = new Map();
   const existing = [...plan.regions, ...plan.regions.flatMap((region) => region.behaviors ?? []), ...plan.waiting];
   for (const { document } of existing) if (document) before.set(document, document.toObject());
-  const describe = (written) => () => describeWritten(resultOf(scene, written, before));
+  const links = new Map();
+  for (const region of plan.deleted) {
+    for (const behavior of region.behaviors.values()) {
+      if (behavior.type === "teleportToken") links.set(behavior, absoluteSystem(behavior).destinations);
+    }
+  }
+  const describe = (written) => () => {
+    const changed = [...links].flatMap(([behavior, previous]) =>
+      scene.regions.has(behavior.parent.id) && !sameData(previous, absoluteSystem(behavior).destinations)
+        ? [`destinations of ${behavior.parent.name} (${behavior.id}) changed`]
+        : []
+    );
+    return describeWritten(resultOf(scene, written, before), changed);
+  };
   await runSteps([{ what: "creating the regions", run: () => createRegions(scene, plan.regions) }], describe(plan));
   const regions = plan.regions.map((region) => ({
     ...region,

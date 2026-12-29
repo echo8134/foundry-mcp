@@ -1,5 +1,13 @@
 import { resolveActor } from "./actor-methods.mjs";
-import { changedPaths, diffData, explainRecasts, isPlainObject, pickData, recastLeaves } from "./data-diff.mjs";
+import {
+  changedPaths,
+  diffData,
+  explainRecasts,
+  isPlainObject,
+  pickData,
+  recastLeaves,
+  sameData
+} from "./data-diff.mjs";
 import { MethodError } from "./errors.mjs";
 import { explainFieldProblems, fieldProblems } from "./field-check.mjs";
 import { frameToCanvas } from "./geometry.mjs";
@@ -8,6 +16,21 @@ import { tokenCentre } from "./token-data.mjs";
 import { cleanedChanges, resolveScene, sceneFrame, sceneRect } from "./world.mjs";
 import { kindOf, withoutOwnFlags } from "./write-checks.mjs";
 import { changedInStorage, runSteps } from "./write-steps.mjs";
+
+const TABLE_TOOLS = "foundry-my-modules";
+
+function variantFlags(source) {
+  const flags = source.flags?.[TABLE_TOOLS];
+  if (![flags?.variant].flat().some(Boolean) || !game.modules?.get(TABLE_TOOLS)?.api?.getVariants) return;
+  return flags;
+}
+
+// Table Tools temporarily hides inactive variants. Only the GM's saved choice is editable.
+export function editableToken(source) {
+  const flags = variantFlags(source);
+  const hidden = flags?.gmHidden ?? flags?.releaseHidden ?? flags?.restore?.hidden;
+  return typeof hidden === "boolean" ? { ...source, hidden } : source;
+}
 
 /** Token fields a caller may not give, with what to do instead. */
 const NOT_GIVEN = Object.freeze({
@@ -188,7 +211,7 @@ export async function placeTokens({ scene, request }) {
     }
     if (!created) continue;
     const wanted = { ...pickData(token._source, asked), ...corner };
-    const unapplied = bridgePaths(diffData(wanted, created._source).paths);
+    const unapplied = bridgePaths(diffData(wanted, editableToken(created._source)).paths);
     tokens.push({
       id: created.id,
       name: created.name,
@@ -264,7 +287,22 @@ function planUpdate(scene, { frame, tokens }) {
     }
     checkKeptAsGiven(fields, wanted, index);
     if (at !== undefined) Object.assign(wanted, cornerChange(token, at, snap, wanted, geometry, index));
-    return { token, wanted, ...diffData(wanted, token._source) };
+    const saved = variantFlags(token._source);
+    const supplied = wanted.flags?.[TABLE_TOOLS];
+    if (saved && wanted.hidden !== undefined && supplied !== undefined) {
+      // An edited tokenData entry still echoes the previous GM choice in its flags.
+      if (!isPlainObject(supplied)) throw refuse(index, `Expected an object for flags.${TABLE_TOOLS}.`);
+      for (const key of ["gmHidden", "releaseHidden", "restore"]) {
+        if (sameData(supplied[key], saved[key])) delete supplied[key];
+      }
+    }
+    const { paths, changes } = diffData(wanted, editableToken(token._source));
+    if (changes.hidden !== undefined && saved) {
+      changes.flags ??= {};
+      changes.flags[TABLE_TOOLS] ??= {};
+      changes.flags[TABLE_TOOLS].gmHidden = changes.hidden;
+    }
+    return { token, wanted, paths, changes };
   });
   return { geometry, plans };
 }
@@ -279,7 +317,7 @@ export function prepareUpdate(request) {
 function describeWritten(plans, before) {
   const changed = plans.map(({ token, wanted }, index) => ({
     id: token.id,
-    paths: bridgePaths(changedPaths(wanted, before[index], token._source))
+    paths: bridgePaths(changedPaths(wanted, before[index], editableToken(token._source)))
   }));
   const written = changed.filter(({ paths }) => paths.length > 0).map(({ id, paths }) => `${id} (${paths.join(", ")})`);
   if (written.length === 0) return "None of the given tokens was changed.";
@@ -300,7 +338,7 @@ export async function updateTokens({ scene, request }) {
   // Planned again inside the write queue: see placeTokens.
   const { geometry, plans } = planUpdate(scene, request);
   const movementFields = CONFIG.Token.documentClass.MOVEMENT_FIELDS;
-  const before = plans.map(({ token, wanted }) => pickData(token._source, wanted));
+  const before = plans.map(({ token, wanted }) => pickData(editableToken(token._source), wanted));
   const moves = {};
   const updates = [];
   for (const { token, paths, changes } of plans) {
@@ -328,11 +366,12 @@ export async function updateTokens({ scene, request }) {
   );
   return {
     tokens: plans.map(({ token, wanted }, index) => {
-      const unapplied = bridgePaths(diffData(wanted, token._source).paths);
+      const stored = editableToken(token._source);
+      const unapplied = bridgePaths(diffData(wanted, stored).paths);
       return {
         id: token.id,
         at: tokenCentre(token, geometry.frame, geometry.rect),
-        changed: bridgePaths(changedPaths(wanted, before[index], token._source)),
+        changed: bridgePaths(changedPaths(wanted, before[index], stored)),
         ...(unapplied.length > 0 && { unapplied })
       };
     }),

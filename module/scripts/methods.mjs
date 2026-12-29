@@ -29,7 +29,14 @@ import { drawLights, drawRegions, drawTokens, drawWalls } from "./scene-drawing.
 import { getSchema } from "./schema-methods.mjs";
 import { FLAG_SCOPE, isManaged, isOnLevel, ownedEntries, replacedBySync } from "./scope.mjs";
 import { storedTokenData, tokenFields } from "./token-data.mjs";
-import { deleteTokens, placeTokens, preparePlacement, prepareUpdate, updateTokens } from "./token-methods.mjs";
+import {
+  deleteTokens,
+  editableToken,
+  placeTokens,
+  preparePlacement,
+  prepareUpdate,
+  updateTokens
+} from "./token-methods.mjs";
 import { classifyWall, wallFields } from "./wall-kinds.mjs";
 import {
   checkLevels,
@@ -113,7 +120,7 @@ async function getScene({ sceneId, tokens: tokenIds = [] }) {
       managed: isManaged(light)
     })),
     tokens: scene.tokens.map((token) => tokenFields(token, frame, rect)),
-    tokenData: tokenIds.map((id) => storedTokenData(scene.tokens.get(id), frame, rect)),
+    tokenData: tokenIds.map((id) => editableToken(storedTokenData(scene.tokens.get(id), frame, rect))),
     regions: scene.regions.map((region) => regionFields(region, frame, rect))
   };
 }
@@ -272,7 +279,7 @@ function buildLights(scene, { frame, lights, levels = [] }) {
  * Foundry skips a document that fails validation or that a hook refuses, on create and on delete, and resolves with
  * the rest (client/data/client-backend.mjs, #preCreateDocumentArray and #preDeleteDocumentArray).
  */
-async function undoPartialCreate(scene, documentName, created, requested, noun) {
+async function undoCreate(scene, documentName, created, noun, reason) {
   const ids = created.map((document) => document.id);
   let removedIds = [];
   let failure = null;
@@ -294,10 +301,7 @@ async function undoPartialCreate(scene, documentName, created, requested, noun) 
   if (left > 0) {
     outcome += `; ${left} remain in the scene. They are flagged as bridge-made, so the next sync of the same level set removes them (ids ${remaining.join(", ")})`;
   }
-  throw new MethodError(
-    "foundry_error",
-    `Foundry created ${ids.length} of ${requested} ${noun}: it skips one that fails its validation or that a hook refuses. ${outcome}, and the existing ${noun} were left in place.`
-  );
+  throw new MethodError("foundry_error", `${reason} ${outcome}, and the existing ${noun} were left in place.`);
 }
 
 const checkWallRequest = (scene, { levels = [] }) => checkLevels(scene, levels);
@@ -326,27 +330,44 @@ async function syncWalls({ scene, request }) {
       "Every segment of the given paths collapses to a point at this frame, so there is nothing to draw. Nothing was changed. Check the frame, or pass empty paths to remove the bridge-made walls."
     );
   }
-  const target = { sceneId: scene.id, sceneName: scene.name };
-  // Create first, delete after: a failed create leaves the scene as it was, and the next sync clears what a crash left.
-  const replaced = scene.walls
-    .filter((wall) => replacedBySync(wall, request.levels ?? [], sceneLevelIds(scene)))
-    .map((wall) => wall.id);
-  const created = data.length > 0 ? await scene.createEmbeddedDocuments("Wall", data) : [];
-  if (created.length < data.length) await undoPartialCreate(scene, "Wall", created, data.length, "walls");
-  const deleted = replaced.length > 0 ? (await scene.deleteEmbeddedDocuments("Wall", replaced)).length : 0;
-  return { deleted, created: created.length, ids: created.map((wall) => wall.id), skipped, ...target };
+  return { ...(await replaceManaged(scene, request, "Wall", "walls", data)), skipped };
 }
 
 async function syncLights({ scene, request }) {
-  const data = buildLights(scene, request);
-  const target = { sceneId: scene.id, sceneName: scene.name };
-  const replaced = scene.lights
-    .filter((light) => replacedBySync(light, request.levels ?? [], sceneLevelIds(scene)))
-    .map((light) => light.id);
-  const created = data.length > 0 ? await scene.createEmbeddedDocuments("AmbientLight", data) : [];
-  if (created.length < data.length) await undoPartialCreate(scene, "AmbientLight", created, data.length, "lights");
-  const deleted = replaced.length > 0 ? (await scene.deleteEmbeddedDocuments("AmbientLight", replaced)).length : 0;
-  return { deleted, created: created.length, ids: created.map((light) => light.id), ...target };
+  return replaceManaged(scene, request, "AmbientLight", "lights", buildLights(scene, request));
+}
+
+async function replaceManaged(scene, { levels = [] }, documentName, noun, data) {
+  const owned = scene[noun].filter((doc) => replacedBySync(doc, levels, sceneLevelIds(scene)));
+  const variants = owned.filter((doc) => [doc.flags?.["foundry-my-modules"]?.variant].flat().some(Boolean));
+  if (variants.length) {
+    throw new MethodError(
+      "invalid_params",
+      `Replacing these ${noun} would discard their Table Tools variants: ${variants.map((doc) => doc.id).join(", ")}. Edit them in Foundry. Nothing was written.`
+    );
+  }
+  // Create first. Once any originals are gone, rolling back would leave a hole in the scene.
+  const replaced = owned.map((doc) => doc.id);
+  const created = data.length ? await scene.createEmbeddedDocuments(documentName, data) : [];
+  if (created.length < data.length) {
+    await undoCreate(
+      scene,
+      documentName,
+      created,
+      noun,
+      `Foundry created ${created.length} of ${data.length} ${noun}: it skips one that fails its validation or that a hook refuses.`
+    );
+  }
+  const deleted = replaced.length ? await scene.deleteEmbeddedDocuments(documentName, replaced) : [];
+  const ids = created.map((doc) => doc.id);
+  if (deleted.length !== replaced.length) {
+    const removed = new Set(deleted.map((doc) => doc.id));
+    const remaining = replaced.filter((id) => !removed.has(id));
+    const reason = `Foundry deleted ${deleted.length} of ${replaced.length} old ${noun}. Still present: ${remaining.join(", ")}.`;
+    if (!deleted.length && created.length) await undoCreate(scene, documentName, created, noun, reason);
+    throw new MethodError("foundry_error", `${reason} Created ${ids.length} ${noun}. Check get_scene before retrying.`);
+  }
+  return { deleted: deleted.length, created: ids.length, ids, sceneId: scene.id, sceneName: scene.name };
 }
 
 async function deleteWalls({ scene, request: { ids, all } }) {
