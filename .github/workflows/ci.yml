@@ -10,7 +10,7 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   check:
@@ -18,6 +18,9 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 24
@@ -29,3 +32,14 @@ jobs:
         run: |
           "$CHROME_PATH" --version
           npm run check
+      - name: Test release safeguards
+        run: python3 -m unittest discover -s .github/scripts
+      - name: Build and verify the Foundry package
+        env:
+          RELEASE_PR: ${{ startsWith(github.head_ref, 'release-please--') }}
+        run: |
+          if [[ "$RELEASE_PR" == true ]]; then
+            python3 .github/scripts/package.py "$RUNNER_TEMP/dist" "$(jq -r '"v" + .version' package.json)" HEAD^1
+          else
+            python3 .github/scripts/package.py "$RUNNER_TEMP/dist"
+          fi
