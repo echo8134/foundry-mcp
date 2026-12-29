@@ -3092,9 +3092,10 @@ try {
       } finally {
         await page.evaluate((id) => Hooks.off("preCreateRegion", id), hook);
       }
-      await tool(client, "sync_regions", args);
+      const edit = { ...source, behaviors: [{ type: "teleportToken", disabled: false }] };
+      await tool(client, "sync_regions", { ...args, regions: [edit, landing] });
       const [region] = (await pageRegions()).filter((region) => region.name === source.name);
-      same(region.behaviors[0].leadsTo, [landing.name], "the destination after retry");
+      same(region.behaviors[0].leadsTo, [landing.name], "the destination after retry with a partial edit");
       await tool(client, "sync_regions", { ...args, regions: [] });
     });
 
@@ -3304,7 +3305,14 @@ try {
         [0, 0, 0, [{ id: byHand.id, name: "e2e trapdoor" }]],
         "the sync beside a region made by hand"
       );
-      const emptied = await tool(client, "sync_regions", { sceneId: levelSceneId, levels: [upper.id], regions: [] });
+      const empty = { sceneId: levelSceneId, levels: [upper.id], regions: [] };
+      await assertRejects(
+        tool(client, "sync_regions", empty),
+        /e2e shaft.*still points to e2e trapdoor.*Nothing was written/
+      );
+      const onTower = { sceneId: levelSceneId, levels: [tower.id] };
+      await tool(client, "sync_regions", { ...onTower, regions: [{ ...shaft(), behaviors: [] }] });
+      const emptied = await tool(client, "sync_regions", empty);
       same(emptied.deleted, 1, "the bridge-made region of the upper level deleted");
       same(
         await page.evaluate(
@@ -3321,6 +3329,7 @@ try {
         regions: [trapdoor()]
       });
       same([rebuilt.created, rebuilt.regions[0].behaviors[0].pending], [1, undefined], "the trapdoor built again");
+      await tool(client, "sync_regions", { ...onTower, regions: [shaft()] });
       await page.evaluate((id, region) => game.scenes.get(id).regions.get(region).delete(), levelSceneId, byHand.id);
     });
 
