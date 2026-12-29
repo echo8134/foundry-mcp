@@ -144,6 +144,27 @@ describe("sync_regions and the stairs between levels", () => {
     assert.deepEqual(await destinationsOf("Down"), [named("Up")[0].uuid]);
   });
 
+  it("resolves omitted destinations in a partial behavior update and retries only a refused target", async () => {
+    const levels = ["lvl1"];
+    const far = world.addDocument("Region", { name: "Far", levels }, { parent: scene });
+    await sync({ levels, regions: [door("Down", far.uuid, { region: "Up" }, { region: "Loft" })] });
+    const off = { name: "Down", shapes: [box(0, 0)], behaviors: [{ type: "teleportToken", disabled: true }] };
+    const request = { levels, regions: [off, door("Up"), door("Loft")] };
+    world.control.vetoDocument = (type, data) => type === "Region" && data.name === "Loft";
+    const first = await sync(request);
+    assert.deepEqual(first.regions[0].behaviors[0].pending, ["Loft"]);
+    assert.deepEqual(await destinationsOf("Down"), [far.uuid, named("Up")[0].uuid, { region: "Loft" }]);
+    assert.equal(behaviorOf("Down")._source.disabled, true);
+
+    world.control.vetoDocument = null;
+    const second = await sync(request);
+    assert.equal(second.regions[0].behaviors[0].pending, undefined);
+    assert.deepEqual(await destinationsOf("Down"), [far.uuid, named("Up")[0].uuid, named("Loft")[0].uuid]);
+    const before = writes();
+    assert.equal((await sync(request)).updated, 0);
+    assert.deepEqual(writes(), before);
+  });
+
   it("leads a waiting name on only to the one bridge-made region of that name, and only if it is on one level", async () => {
     await sync({ levels: ["lvl1"], regions: [door("Down", { region: "Up" }, { region: "Loft" })] });
     world.addDocument("Region", { name: "Up", levels: ["upper"] }, { parent: scene });
@@ -420,6 +441,75 @@ describe("sync_regions and the stairs between levels", () => {
       await assert.rejects(sync(args), refused(code, message), JSON.stringify(args));
     }
     assert.deepEqual([writes(), scene.regions.size], [[], 3]);
+  });
+
+  it("protects a retained destination until the source is removed or retargeted", async () => {
+    const levels = ["upper"];
+    await sync({ levels, regions: [door("East", { region: "West" }), door("West")] });
+    const east = { name: "East", shapes: [box(1, 1)] };
+    const before = writes();
+    for (const entry of [east, { ...east, behaviors: [{ type: "teleportToken", disabled: true }] }]) {
+      await assert.rejects(sync({ levels, regions: [entry] }), refused("invalid_params", /East.*West/));
+    }
+    assert.deepEqual(writes(), before);
+    assert.deepEqual(await destinationsOf("East"), [named("West")[0].uuid]);
+
+    const retarget = await sync({ levels, regions: [door("East", { region: "South" }), door("South")] });
+    assert.equal(retarget.deleted, 1);
+    assert.deepEqual(await destinationsOf("East"), [named("South")[0].uuid]);
+    assert.equal((await sync({ levels, regions: [] })).deleted, 2);
+  });
+
+  it("protects destinations of untouched regions even in another scene", async () => {
+    const levels = ["upper"];
+    await sync({ levels, regions: [door("West")] });
+    const crypt = world.addScene({ name: "Crypt" });
+    world.addDocument("Region", door("Trapdoor", named("West")[0].uuid), { parent: crypt });
+    const before = writes();
+    await assert.rejects(sync({ levels, regions: [] }), refused("invalid_params", /Trapdoor.*West/));
+    assert.deepEqual(writes(), before);
+  });
+
+  it("keeps the destination when a hook refuses a retarget or removal of the behavior", async () => {
+    const levels = ["upper"];
+    await sync({ levels, regions: [door("East", { region: "West" }), door("West")] });
+    world.control.vetoDocumentUpdate = (type) => type === "RegionBehavior";
+    world.control.vetoDocumentDelete = (document) => document.documentName === "RegionBehavior";
+    for (const entry of [door("East"), { ...door("East"), behaviors: [] }]) {
+      await assert.rejects(sync({ levels, regions: [entry] }), refused("foundry_error", /East.*West/));
+      assert.deepEqual(await destinationsOf("East"), [named("West")[0].uuid]);
+    }
+    world.control.vetoDocumentDelete = null;
+    assert.equal((await sync({ levels, regions: [{ ...door("East"), behaviors: [] }] })).deleted, 1);
+  });
+
+  it("keeps the target when a hook refuses deletion of the source", async () => {
+    const levels = ["lvl1"];
+    await sync({ levels, regions: [door("A", { region: "B" }), door("B")] });
+    world.control.vetoDocumentDelete = (doc) => doc.documentName === "Region" && doc.name === "A";
+    await assert.rejects(sync({ levels, regions: [] }), refused("foundry_error", /still exist.*A/));
+    assert.deepEqual(await destinationsOf("A"), [named("B")[0].uuid]);
+    world.control.vetoDocumentDelete = null;
+    assert.equal((await sync({ levels, regions: [] })).deleted, 2);
+  });
+
+  it("breaks cycles before a partial deletion and retains unrelated destinations", async () => {
+    const levels = ["lvl1"];
+    const far = world.addDocument("Region", { name: "Far", levels }, { parent: scene });
+    await sync({ levels, regions: [door("A", { region: "B" }, far.uuid), door("B", { region: "A" })] });
+    world.control.vetoDocumentUpdate = (type) => type === "RegionBehavior";
+    await assert.rejects(sync({ levels, regions: [] }), refused("foundry_error", /still points to/));
+    assert.deepEqual(await destinationsOf("A"), [named("B")[0].uuid, far.uuid]);
+    world.control.vetoDocumentUpdate = null;
+    world.control.vetoDocumentDelete = (doc) => doc.documentName === "Region" && doc.name === "A";
+    await assert.rejects(
+      sync({ levels, regions: [] }),
+      refused("foundry_error", /still exist.*A.*destinations of A .*changed/)
+    );
+    assert.deepEqual(await destinationsOf("A"), [far.uuid]);
+    assert.equal(named("B").length, 0);
+    world.control.vetoDocumentDelete = null;
+    assert.equal((await sync({ levels, regions: [] })).deleted, 1);
   });
 
   it("refuses a destination that the same call deletes", async () => {

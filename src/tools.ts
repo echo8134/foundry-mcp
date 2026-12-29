@@ -51,7 +51,8 @@ const TOKEN_ENTRY =
   "`at` is the token's centre in `frame` (omit frame for scene pixels) and must lie inside the scene rectangle, " +
   "whose far edges are outside. Any other key is a stored token field (get_schema with document Token lists them), " +
   "for example hidden, elevation, level, rotation, name, disposition (-2 secret, -1 hostile, 0 neutral, 1 friendly), " +
-  "actorLink, texture, light, sight, width, height, flags. x, y, delta, keys starting with _ and keys with a dot or " +
+  "actorLink, texture, light, sight, width, height, flags. With Table Tools variants, hidden is the GM's saved " +
+  "choice. An inactive token stays masked until its variant is active. x, y, delta, keys starting with _ and keys with a dot or " +
   "a leading -= or == are refused. width and height are stored, but dnd5e sets a creature token's size from its " +
   "actor's size when the actor's size changes, unless flags.dnd5e.lockSize is true. And " +
   SENSES_SET_VISION +

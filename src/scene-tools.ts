@@ -239,7 +239,8 @@ export const SCENE_SPECS = {
       "flags.dnd5e.lockSize), elevation in grid distance units, level the one level id the token is on, disposition " +
       "-2 secret, -1 hostile, 0 neutral, 1 friendly, and hp {value, max} of the token's own actor when it has hit " +
       "points. Pass token ids as tokens to get their full stored data in tokenData, in the shape update_tokens " +
-      "takes: id and at in place of _id, x and y. An entry passed back unchanged writes nothing. The stored sight " +
+      "takes: id and at in place of _id, x and y. An entry passed back unchanged writes nothing. For Table Tools " +
+      "variant tokens, tokenData.hidden gives the GM's saved choice and tokens[].hidden includes the variant mask. The stored sight " +
       "is not always what a token sees: " +
       SENSES_SET_VISION +
       ". Levels are `{id, name, sort, initial, elevation {bottom, top}, background {src, color}, foreground {src}, " +
@@ -358,7 +359,8 @@ export const SCENE_SPECS = {
       "but paths may be empty, which only removes the bridge-made walls; paths that were given but yield no wall " +
       "(every segment collapses to a point at that frame) are refused. With levels, only the bridge-made walls " +
       "that belong to exactly that level set are replaced (no levels means the walls on all levels, and a set that " +
-      "names every level of the scene counts as no levels); bridge-made walls of other level sets stay. A request that cannot be built is refused before anything is written, and if " +
+      "names every level of the scene counts as no levels); bridge-made walls of other level sets stay. " +
+      "The call refuses to replace Table Tools variant walls. A deletion veto reports the remaining old ids as an error. A request that cannot be built is refused before anything is written, and if " +
       "Foundry creates fewer walls than asked the ones it made are deleted again and the old walls stay (an " +
       "error says how many it created, and how many of those could be removed again). Safe to run again with the " +
       "same input: it ends with exactly the given walls, also after an interrupted run. It is not atomic in Foundry, so a run that stops between the two " +
@@ -392,6 +394,7 @@ export const SCENE_SPECS = {
       "field left out takes Foundry's default. Foundry clamps a position outside the canvas when it draws the " +
       "light; get_scene still reports the position as stored. Takes levels as sync_walls does: only the " +
       "bridge-made lights that belong to exactly that level set are replaced, those of other level sets stay. " +
+      "The call refuses to replace Table Tools variant lights. A deletion veto reports the remaining old ids as an error. " +
       "The lights of get_scene can be passed back as they are, with one limit: the read-only keys id and managed " +
       "are accepted and not sent to Foundry, a light with managed: false (hand-placed) is left out before " +
       "validation, without being checked, and a light whose levels are another level set than this call's levels is " +
@@ -454,11 +457,14 @@ export const SCENE_SPECS = {
       "name that no region has yet is left out of the destinations, reported as pending in the result of that " +
       "behavior, and kept on the behavior (in flags.foundry-mcp.pending). Every later sync_regions of the scene, of " +
       "whatever level set, leads such a name on once exactly one bridge-made region has it and is on one level: it " +
-      "adds that region to the destinations and reports it under resolved. So two regions on different levels that " +
+      "adds that region to the destinations. A behavior edited in the call reports the change in its entry, " +
+      "an untouched one under resolved. So two regions on different levels that " +
       "name each other take two calls: the first level set (pending), then the second, which completes the first. " +
       "From then on each call finds both and changes nothing. get_scene returns a name that is still waiting as " +
       '{region: "<name>"} among the destinations, so passing its regions back keeps it. A sync of the behavior\'s ' +
-      "own level set whose entry no longer gives the name drops it. No behavior that " +
+      "own level set drops a waiting name only when it supplies destinations without that name. " +
+      "Before deleting a region, remove or retarget any surviving teleports to it, including in other scenes. " +
+      "No behavior that " +
       "runs code is created or changed: executeScript and executeMacro are refused as in create_documents. The " +
       "regions of get_scene can be passed back as they are: id is read and never written, an entry with managed: " +
       "false (made by hand) is left out, so is an entry whose own levels are another level set than the call's, and " +
