@@ -17,15 +17,15 @@
     "e2e": "node e2e/foundry.e2e.mjs"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "~1.32.0",
-    "puppeteer-core": "^25.17.0",
+    "@modelcontextprotocol/sdk": "~1.32.3",
+    "puppeteer-core": "^26.3.0",
     "ws": "^8.23.0",
     "zod": "^4.6.7"
   },
   "devDependencies": {
-    "@biomejs/biome": "2.6.8",
-    "@types/node": "^26.6.6",
+    "@biomejs/biome": "2.6.12",
+    "@types/node": "^26.6.12",
     "@types/ws": "^8.18.2",
-    "typescript": "^7.0.2"
+    "typescript": "^7.1.2"
   }
 }
